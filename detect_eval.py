@@ -168,11 +168,43 @@ def split_single(path: str, window: float, split_frac: float):
     return epw_tr, n_win_tr, epw_te
 
 
+def split_single_by_label(path: str, window: float, benign_holdout: float, seed: int = 42):
+    """單檔模式(Mode B)：一份 conn.log 依 label 拆分。
+    benign flow → 大部分學門檻 + 建白名單；保留 benign_holdout 比例的 benign 當測試負樣本。
+    malicious flow → 全部進測試集當正樣本。
+    這樣測試集同時有良性(量 FP/FPR)與惡意(量 Recall)，指標才完整。"""
+    df = bg.assign_windows(bg.normalize(bg.parse_zeek_log(path)), window)
+    epw = bg.edges_per_window(df)
+    is_benign = epw["label"].isin(BENIGN_LABELS)
+    benign, mal = epw[is_benign], epw[~is_benign]
+    if benign.empty:
+        raise SystemExit(f"{path}: 沒有任何 benign flow，無法學門檻。請改用兩檔模式 --train/--test。")
+    if mal.empty:
+        raise SystemExit(f"{path}: 沒有任何 malicious flow，無從驗證。")
+
+    test_benign = benign.sample(frac=benign_holdout, random_state=seed) if benign_holdout > 0 \
+        else benign.iloc[0:0]
+    train_benign = benign.drop(test_benign.index)
+    if train_benign.empty:
+        raise SystemExit(f"{path}: benign_holdout={benign_holdout} 太大，訓練集沒樣本。")
+
+    epw_tr = train_benign
+    n_win_tr = int(train_benign["window_id"].nunique())
+    epw_te = pd.concat([test_benign, mal], ignore_index=True)
+    if test_benign.empty:
+        print("  [警告] benign-holdout=0：測試集沒有良性樣本，FP/FPR/specificity/ROC-AUC 不具意義。")
+    return epw_tr, n_win_tr, epw_te
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="正常流量學門檻 → 惡意資料驗證 → performance metrics")
-    ap.add_argument("--single", help="單一(IoT-23 已 labeled) conn.log，依時間自動切 train/test")
+    ap.add_argument("--single", help="單一(IoT-23 已 labeled) conn.log，於程式內拆 train/test")
+    ap.add_argument("--split-mode", choices=["label", "temporal"], default="label",
+                    help="單檔拆分方式：label=依標籤(Mode B,預設) / temporal=依時間")
+    ap.add_argument("--benign-holdout", type=float, default=0.3,
+                    help="label 模式下保留多少比例 benign 當測試負樣本，預設 0.3")
     ap.add_argument("--split-frac", type=float, default=0.5,
-                    help="單檔模式下前段(學門檻)占比，預設 0.5")
+                    help="temporal 模式下前段(學門檻)占比，預設 0.5")
     ap.add_argument("--train", help="正常流量 conn.log（學門檻）；兩檔模式用")
     ap.add_argument("--test", help="測試 conn.log（含惡意，驗證）；兩檔模式用")
     ap.add_argument("--window", type=float, default=60.0, help="時間窗大小（秒）")
@@ -188,8 +220,13 @@ def main(argv=None):
 
     # 1) 取得 train / test 的逐邊權重表
     if args.single:
-        print(f"[單檔模式] {args.single}  前 {args.split_frac:.0%} 時間窗(benign)學門檻，其餘驗證")
-        epw_tr, n_win_tr, epw_te = split_single(args.single, args.window, args.split_frac)
+        if args.split_mode == "label":
+            print(f"[單檔模式/Mode B] {args.single}  benign 學門檻(保留 {args.benign_holdout:.0%} 當測試負樣本) + 全部 malicious 驗證")
+            epw_tr, n_win_tr, epw_te = split_single_by_label(
+                args.single, args.window, args.benign_holdout)
+        else:
+            print(f"[單檔模式/時間切分] {args.single}  前 {args.split_frac:.0%} 時間窗(benign)學門檻，其餘驗證")
+            epw_tr, n_win_tr, epw_te = split_single(args.single, args.window, args.split_frac)
     else:
         epw_tr, n_win_tr = load_edges_per_window(args.train, args.window, args.train_benign_only)
         epw_te, _ = load_edges_per_window(args.test, args.window, benign_only=False)
