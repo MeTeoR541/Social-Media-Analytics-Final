@@ -114,22 +114,44 @@ traffic and reports metrics. Two detection mechanisms:
 2. **Weight-threshold breach** — for a known edge, `n_flows` / `total_pkts` /
    `total_bytes` exceeding its threshold `τ_e` → floods, exfiltration.
 
-### Mode A — single labeled file (temporal split)
+There are two ways to provide data: a **single labeled file** (`--single`, split
+internally) or **two separate files** (`--train` + `--test`). Pick **either**.
 
-For one IoT-23 `conn.log.labeled` that mixes benign + malicious. The earliest
-`--split-frac` of time windows (benign flows only) train the thresholds; the rest
-is the test set. Train and test share the same IP space, avoiding cross-capture
-identity mismatch.
+### Usage 1 — single labeled file, label split (default, recommended)
+
+For one IoT-23 `conn.log.labeled` mixing benign + malicious. The split happens
+**by label**: most benign flows learn the thresholds + edge whitelist, while a
+held-out fraction of benign (`--benign-holdout`, default 0.3) plus **all**
+malicious flows form the test set. Keeping some benign in the test set is what
+makes FP / FPR / specificity / ROC-AUC meaningful.
 
 ```bash
 python detect_eval.py --single CTU-IoT-Malware-xx.conn.log.labeled \
-                      --window 30 --split-frac 0.5
+                      --window 60 --benign-holdout 0.3
+# (--split-mode label is the default)
 ```
 
-### Mode B — separate train / test files
+> Why label split (not temporal): in many IoT-23 captures the malware beacons
+> from the very start, so an early "benign" period is contaminated by attack
+> traffic — a temporal split would learn the C&C channel as normal. Splitting by
+> label trains strictly on benign-labeled flows.
+
+### Usage 2 — single labeled file, temporal split
+
+Earliest `--split-frac` of time windows (benign flows only) learn the thresholds;
+later windows are the test set. Only appropriate when the capture has a genuinely
+clean benign period before any attack.
+
+```bash
+python detect_eval.py --single capture.conn.log.labeled \
+                      --window 30 --split-mode temporal --split-frac 0.5
+```
+
+### Usage 3 — separate train / test files
 
 For "IoT-Flock benign vs. a separate malicious capture", or an IoT-23 benign
-capture vs. a malicious one.
+capture vs. a malicious one. This is the right choice when one capture is almost
+entirely malicious (too little benign to split internally).
 
 ```bash
 python detect_eval.py --train normal.conn.log \
@@ -141,8 +163,10 @@ python detect_eval.py --train normal.conn.log \
 
 | Arg | Default | Description |
 |-----|---------|-------------|
-| `--single` | – | single labeled `conn.log`; auto temporal split into train/test |
-| `--split-frac` | `0.5` | (single mode) fraction of earliest windows used to learn thresholds |
+| `--single` | – | single labeled `conn.log`; split internally (see `--split-mode`) |
+| `--split-mode` | `label` | single-file split: `label` (by label, Mode B) or `temporal` (by time) |
+| `--benign-holdout` | `0.3` | (label split) fraction of benign kept as test negatives |
+| `--split-frac` | `0.5` | (temporal split) fraction of earliest windows used to learn thresholds |
 | `--train` | – | (two-file mode) benign `conn.log` for threshold learning |
 | `--test` | – | (two-file mode) test `conn.log` (may contain malicious) |
 | `--train-benign-only` | off | (two-file mode) keep only `label=Benign` flows when learning thresholds |
@@ -181,13 +205,13 @@ python detect_eval.py --train sample_train.conn.log.labeled \
                       --test  sample_test.conn.log.labeled \
                       --window 60 --train-benign-only
 
-# 3b) single-file evaluation (temporal split)
-python detect_eval.py --single sample_test.conn.log.labeled --window 30 --split-frac 0.5
+# 3b) single-file evaluation (label split, default)
+python detect_eval.py --single sample_test.conn.log.labeled --window 60 --benign-holdout 0.3
 ```
 
 Expected on the synthetic data: both attacks detected, Recall = 1.0, ROC/PR-AUC = 1.0,
 with a small number of benign false positives near the P99 threshold (tunable via
-`--pct` / `--split-frac`).
+`--pct` / `--benign-holdout`).
 
 ---
 
@@ -196,12 +220,20 @@ with a small number of benign false positives near the P99 threshold (tunable vi
 **IoT-23**
 
 ```bash
-# already labeled — feed directly (single-file mode)
-python detect_eval.py --single CTU-IoT-Malware-Capture-xx.conn.log.labeled --window 30
+# already labeled — feed directly (single-file, label split by default)
+python detect_eval.py --single CTU-IoT-Malware-Capture-xx.conn.log.labeled --window 60
 ```
 Captures that are almost entirely malicious (e.g. pure Mirai) have too little
-benign traffic for a temporal split — use **Mode B**, pairing a benign/honeypot
-capture as `--train` with the malicious capture as `--test`.
+benign traffic to split internally — use **two-file mode** (Usage 3), pairing a
+benign/honeypot capture as `--train` with the malicious capture as `--test`.
+
+> **Caveat seen in practice:** many IoT-23 captures contain a *single* infected
+> device whose graph is just a star to external IPs, and IoT-23 labels some flows
+> of a C&C channel as benign. So that device's benign traffic already fans out to
+> many external IPs, and the C&C edge gets whitelisted — limiting new-edge
+> detection. Such single-device captures also have no real community structure;
+> use multi-device captures (or the IoT-Flock environment) to exercise the
+> community-graph aspect.
 
 **IoT-Flock (your own capture)**
 
